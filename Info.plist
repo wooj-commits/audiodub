@@ -2,9 +2,11 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>NSAudioCaptureUsageDescription</key>
-	<string>Audio Dub listens to audio playing on this Mac, such as a YouTube video, so it can translate that speech and speak it in another language. The dubbed voice from Audio Dub is left out of the recording.</string>
+	<string>AudioDub listens to audio playing on this Mac, such as a YouTube video, so it can translate that speech and speak it in another language. The dubbed voice from AudioDub is left out of the recording.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Audio Dub transcribes the audio you are watching so it can dub it into another language. Speech recognition runs on this Mac.</string>
+	<string>AudioDub transcribes the audio you are watching so it can dub it into another language. Speech recognition runs on this Mac.</string>
 </dict>
 </plist>
