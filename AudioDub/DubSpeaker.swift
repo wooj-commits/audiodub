@@ -32,14 +32,17 @@ final class DubSpeaker: NSObject, @unchecked Sendable {
     private var queued: [SpeechRequest] = []
     private var writing = false
     private var enabled = false
+    private var speechConverter: AVAudioConverter?
+    private var speechConverterSource: AVAudioFormat?
+    private var writeWatchdog: Task<Void, Never>?
+    private var writeGeneration = 0
+    private var deliveredThisLine = 0
     #if os(iOS)
     private let inputGate = OSAllocatedUnfairLock(initialState: false)
     private var phoneTapInstalled = false
     private let keepAlivePlayer = AVAudioPlayerNode()
     private var keepAliveBuffer: AVAudioPCMBuffer?
     private var keepAliveScheduled = false
-    private var speechConverter: AVAudioConverter?
-    private var speechConverterSource: AVAudioFormat?
     #endif
 
     func useVoice(identifier: String) {
@@ -111,9 +114,9 @@ final class DubSpeaker: NSObject, @unchecked Sendable {
     func prepare() throws {
         dispatchPrecondition(condition: .onQueue(.main))
         enabled = true
-        if let settings = voice?.audioFileSettings, let format = AVAudioFormat(settings: settings) {
-            connect(format)
-        } else if connectedFormat == nil, let format = AVAudioFormat(standardFormatWithSampleRate: 22_050, channels: 1) {
+        // One fixed format for the life of the engine. Changing it later stops playback, and on
+        // the Mac the system-audio tap then mutes the new player, so the dub goes silent.
+        if connectedFormat == nil, let format = AVAudioFormat(standardFormatWithSampleRate: 22_050, channels: 1) {
             connect(format)
         }
         #if os(iOS)
@@ -164,6 +167,9 @@ final class DubSpeaker: NSObject, @unchecked Sendable {
             self.enabled = false
             self.queued.removeAll()
             self.writing = false
+            self.writeGeneration += 1
+            self.writeWatchdog?.cancel()
+            self.writeWatchdog = nil
             self.synthesizer.stopSpeaking(at: .immediate)
             self.player.stop()
             self.originalPlayer.stop()
@@ -442,11 +448,15 @@ final class DubSpeaker: NSObject, @unchecked Sendable {
         guard enabled, !writing, !queued.isEmpty else { return }
         let request = queued.removeFirst()
         writing = true
+        writeGeneration += 1
+        let generation = writeGeneration
+        deliveredThisLine = 0
         let utterance = AVSpeechUtterance(string: request.text)
-        utterance.voice = request.voiceIdentifier.flatMap(AVSpeechSynthesisVoice.init(identifier:)) ?? voice
+        let requestedVoice = request.voiceIdentifier.flatMap(AVSpeechSynthesisVoice.init(identifier:))
+        utterance.voice = requestedVoice ?? voice
         utterance.rate = speechRate
         utterance.pitchMultiplier = speechPitch
-        utterance.volume = speechVolume
+        utterance.volume = speechVolume >= 0.05 ? speechVolume : 1
         utterance.postUtteranceDelay = sentencePause
         utterance.prefersAssistiveTechnologySettings = false
         logger.info("Speaking \(request.text.count, privacy: .public) characters")
@@ -454,6 +464,8 @@ final class DubSpeaker: NSObject, @unchecked Sendable {
         PhoneLog.write("synthesizing \(request.text.count) characters")
         keepAwake()
         #endif
+        armWriteWatchdog(generation: generation)
+        let canRetry = request.voiceIdentifier != nil
         synthesizer.write(utterance) { [weak self] buffer in
             guard let self else { return }
             let copy = (buffer as? AVAudioPCMBuffer).flatMap { pcm -> AVAudioPCMBuffer? in
@@ -462,47 +474,68 @@ final class DubSpeaker: NSObject, @unchecked Sendable {
             }
             let ended = (buffer as? AVAudioPCMBuffer)?.frameLength == 0 || !(buffer is AVAudioPCMBuffer)
             DispatchQueue.main.async {
-                if let copy, self.enabled {
+                guard generation == self.writeGeneration, self.enabled else { return }
+                if let copy {
+                    self.deliveredThisLine += Int(copy.frameLength)
                     self.play(copy)
                 }
                 if ended {
-                    self.writing = false
-                    if self.enabled {
-                        self.pump()
-                    }
+                    self.finishWriting(canRetry: canRetry && self.deliveredThisLine == 0, text: request.text, generation: generation)
                 }
             }
         }
     }
 
+    /// If a voice produces no audio, speak the same line with the system voice once so the dub is not dropped.
+    private func finishWriting(canRetry: Bool, text: String, generation: Int) {
+        guard generation == writeGeneration else { return }
+        writeWatchdog?.cancel()
+        writeWatchdog = nil
+        writing = false
+        guard enabled else { return }
+        if canRetry {
+            logger.error("Selected voice produced no audio. Retrying with the fallback voice.")
+            #if os(iOS)
+            PhoneLog.write("voice produced no audio, retrying")
+            #endif
+            queued.insert(SpeechRequest(text: text, voiceIdentifier: nil), at: 0)
+        }
+        pump()
+    }
+
+    private func armWriteWatchdog(generation: Int) {
+        writeWatchdog?.cancel()
+        writeWatchdog = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(8))
+            guard let self, generation == self.writeGeneration, self.writing, self.enabled else { return }
+            self.logger.error("Speech synthesis stalled. Continuing with the next line.")
+            self.writeGeneration += 1
+            self.synthesizer.stopSpeaking(at: .immediate)
+            self.writing = false
+            self.pump()
+        }
+    }
+
     private func play(_ buffer: AVAudioPCMBuffer) {
+        guard let output = bufferForPlayer(buffer) else { return }
         #if os(iOS)
-        let output = bufferForPlayer(buffer) ?? buffer
         if !engine.isRunning {
             keepAliveScheduled = false
             try? AVAudioSession.sharedInstance().setActive(true)
             try? engine.start()
             ensureKeepAliveLoop()
         }
-        resumeNodes()
-        player.scheduleBuffer(output, completionHandler: nil)
         #else
-        let needsReconnect = connectedFormat.map { !sameFormat($0, buffer.format) } ?? true
-        if needsReconnect {
-            if engine.isRunning {
-                engine.stop()
-            }
-            connect(buffer.format)
-        }
         if !engine.isRunning {
             try? engine.start()
         }
-        resumeNodes()
-        player.scheduleBuffer(buffer, completionHandler: nil)
         #endif
+        engine.mainMixerNode.outputVolume = 1
+        player.volume = 1
+        resumeNodes()
+        player.scheduleBuffer(output, completionHandler: nil)
     }
 
-    #if os(iOS)
     /// Converts speech onto the player's existing format so playback does not stop the engine.
     private func bufferForPlayer(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
         if connectedFormat == nil {
@@ -531,12 +564,14 @@ final class DubSpeaker: NSObject, @unchecked Sendable {
         }
         guard error == nil, status == .haveData || status == .inputRanDry, output.frameLength > 0 else {
             self.speechConverter = nil
+            logger.error("Couldn't convert speech for playback")
+            #if os(iOS)
             PhoneLog.write("speech convert failed")
-            return buffer
+            #endif
+            return nil
         }
         return output
     }
-    #endif
 
     /// Connects the background-audio player once, with a format AVAudioEngine always accepts.
     /// Connecting it later with the tap's own format raises an exception and quits the app.

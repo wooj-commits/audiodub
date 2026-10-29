@@ -112,6 +112,7 @@ final class DubbingController {
     private var dubWindowTask: Task<Void, Never>?
     private var latestHypothesis = ""
     private var dubbedThrough = ""
+    private var segmentClosed = false
     private var lastTranscriptActivityAt = Date.distantPast
     private var pendingWindowStartedAt: Date?
     private var generation = 0
@@ -359,22 +360,22 @@ final class DubbingController {
         guard isRunning else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if segmentClosed {
+            dubbedThrough = ""
+            pendingWindowStartedAt = nil
+            segmentClosed = false
+        }
         lastTranscriptActivityAt = Date()
         liveHeard = trimmed
         latestHypothesis = trimmed
-        if pendingWindowStartedAt == nil, !undubbedText(in: trimmed).isEmpty {
+        let fresh = DubText.freshSpeech(hypothesis: trimmed, alreadySpoken: dubbedThrough)
+        if pendingWindowStartedAt == nil, !fresh.isEmpty {
             pendingWindowStartedAt = Date()
         }
-    }
-
-    /// Words heard since the last dubbed line. A growing live transcript only contributes the new tail.
-    private func undubbedText(in hypothesis: String) -> String {
-        if dubbedThrough.isEmpty || hypothesis == dubbedThrough { return dubbedThrough.isEmpty ? hypothesis : "" }
-        if hypothesis.hasPrefix(dubbedThrough) {
-            return String(hypothesis.dropFirst(dubbedThrough.count))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+        if isFinal {
+            segmentClosed = true
+            flushDubWindowIfReady(speakerPaused: true)
         }
-        return hypothesis
     }
 
     private func startDubWindow() {
@@ -383,7 +384,7 @@ final class DubbingController {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(250))
                 guard !Task.isCancelled else { return }
-                self?.flushDubWindowIfReady()
+                self?.flushDubWindowIfReady(speakerPaused: false)
             }
         }
     }
@@ -394,25 +395,33 @@ final class DubbingController {
         if clearPending {
             latestHypothesis = ""
             dubbedThrough = ""
+            segmentClosed = false
             lastTranscriptActivityAt = .distantPast
             pendingWindowStartedAt = nil
         }
     }
 
-    private func flushDubWindowIfReady() {
-        let text = undubbedText(in: latestHypothesis)
-        guard !text.isEmpty, let started = pendingWindowStartedAt else { return }
+    private func flushDubWindowIfReady(speakerPaused forcedPause: Bool) {
+        let fresh = DubText.freshSpeech(hypothesis: latestHypothesis, alreadySpoken: dubbedThrough)
+        guard !fresh.isEmpty, pendingWindowStartedAt != nil || forcedPause else { return }
         let now = Date()
-        let voiceGap = now.timeIntervalSince(lastTranscriptActivityAt) >= Self.pauseBeforeDubbingSeconds
+        let voiceGap = forcedPause || now.timeIntervalSince(lastTranscriptActivityAt) >= Self.pauseBeforeDubbingSeconds
+        let started = pendingWindowStartedAt ?? now
         let hitMaxWindow = now.timeIntervalSince(started) >= Self.maxDubWindowSeconds
-        if voiceGap || hitMaxWindow {
-            flushDubWindow(text)
+        guard voiceGap || hitMaxWindow else { return }
+        let split = DubText.speakable(fresh, speakerPaused: voiceGap)
+        let text = split.speak.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.count >= 2 else { return }
+        if split.holdBack.isEmpty {
+            dubbedThrough = latestHypothesis
+            pendingWindowStartedAt = nil
+        } else if latestHypothesis.hasSuffix(split.holdBack) {
+            dubbedThrough = String(latestHypothesis.dropLast(split.holdBack.count))
+            pendingWindowStartedAt = Date()
+        } else {
+            dubbedThrough = latestHypothesis
+            pendingWindowStartedAt = nil
         }
-    }
-
-    private func flushDubWindow(_ text: String) {
-        dubbedThrough = latestHypothesis
-        pendingWindowStartedAt = nil
         guard lines.last?.heard != text else { return }
         let voiceIdentifier = voiceID.isEmpty ? nil : voiceID
         let line = DubLine(heard: text, spoken: "", voiceIdentifier: voiceIdentifier)
@@ -713,12 +722,11 @@ final class OnDeviceTranslator {
         guard let session else {
             throw DubError.packNotInstalled
         }
-        let heard = await AppleIntelligenceDub.correct(text, language: sourceName)
-        let response = try await session.translate(heard)
+        let response = try await session.translate(text)
         let draft = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !draft.isEmpty else { throw TranslationError.nothingToTranslate }
         return await AppleIntelligenceDub.polish(
-            source: heard,
+            source: text,
             draft: draft,
             sourceLanguage: sourceName,
             targetLanguage: targetName

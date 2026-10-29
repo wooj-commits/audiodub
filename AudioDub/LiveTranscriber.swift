@@ -231,6 +231,85 @@ private struct StoppedSession {
     var shouldRelease: Bool
 }
 
+/// Decides which new words are safe to translate so a live transcript is not spoken twice
+/// or cut in the middle of a word.
+enum DubText {
+    static func freshSpeech(hypothesis: String, alreadySpoken: String) -> String {
+        let hypothesis = hypothesis.trimmingCharacters(in: .whitespacesAndNewlines)
+        let spoken = alreadySpoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if hypothesis.isEmpty || hypothesis == spoken { return "" }
+        if spoken.isEmpty { return hypothesis }
+        if hypothesis.hasPrefix(spoken) {
+            return String(hypothesis.dropFirst(spoken.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let spokenWords = words(in: spoken)
+        let nextWords = words(in: hypothesis)
+        guard !spokenWords.isEmpty, !nextWords.isEmpty else { return hypothesis }
+        let shared = commonPrefixCount(spokenWords, nextWords)
+        let overlap = Double(shared) / Double(spokenWords.count)
+        if overlap >= 0.34 {
+            guard nextWords.count > spokenWords.count + 2 else { return "" }
+            return nextWords.dropFirst(shared).joined(separator: " ")
+        }
+        return hypothesis
+    }
+
+    /// At a pause, speak the whole new phrase. During ongoing speech, keep a partial word or
+    /// an unfinished sentence for the next window.
+    static func speakable(_ text: String, speakerPaused: Bool) -> (speak: String, holdBack: String) {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return ("", "") }
+        if speakerPaused { return (text, "") }
+        if let end = lastSentenceEnd(in: text) {
+            let speak = String(text[..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let rest = String(text[end...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if speak.count >= 2 { return (speak, rest) }
+        }
+        guard text.contains(where: { $0 == " " || $0 == "\n" }),
+              let space = text.rangeOfCharacter(from: .whitespacesAndNewlines, options: .backwards)
+        else {
+            return (text, "")
+        }
+        let speak = String(text[..<space.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let hold = String(text[space.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard speak.count >= 2, !hold.isEmpty else { return (text, "") }
+        return (speak, hold)
+    }
+
+    private static func words(in text: String) -> [String] {
+        text.split { $0.isWhitespace }.map { String($0).lowercased() }
+    }
+
+    private static func commonPrefixCount(_ left: [String], _ right: [String]) -> Int {
+        var count = 0
+        while count < left.count, count < right.count, left[count] == right[count] {
+            count += 1
+        }
+        return count
+    }
+
+    private static func lastSentenceEnd(in text: String) -> String.Index? {
+        let endings = Set(".!?。！？…".map { $0 })
+        var last: String.Index?
+        var index = text.startIndex
+        while index < text.endIndex {
+            let character = text[index]
+            let after = text.index(after: index)
+            if endings.contains(character) {
+                let previous = index > text.startIndex ? text[text.index(before: index)] : nil
+                let next = after < text.endIndex ? text[after] : nil
+                let isDecimal = (previous?.isNumber ?? false) && (next?.isNumber ?? false)
+                if !isDecimal {
+                    last = after
+                }
+            }
+            index = after
+        }
+        return last
+    }
+}
+
 enum TranscriberError: LocalizedError {
     case unavailable(Locale.Language)
     case formatUnavailable
