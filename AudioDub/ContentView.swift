@@ -221,6 +221,9 @@ private struct ReadyLine: View {
         } else {
             parts.append("no natural voice installed")
         }
+        if AppleIntelligenceDub.isAvailable {
+            parts.append("Apple Intelligence")
+        }
         return parts.joined(separator: " · ")
     }
 }

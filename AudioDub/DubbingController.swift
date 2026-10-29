@@ -568,6 +568,7 @@ final class DubbingController {
     }
 
     func refreshInstalledVoices() {
+        DubSpeaker.refreshInstalledVoiceCache()
         refreshVoices()
         speaker.useVoice(identifier: voiceID)
         applySpeechTuning()
@@ -586,18 +587,7 @@ final class DubbingController {
             return
         }
         let voices = DubSpeaker.matchingVoices(for: targetLanguage)
-        let duplicateNames = Dictionary(grouping: voices, by: \.name).filter { $0.value.count > 1 }.map(\.key)
-        voiceOptions = voices.map { voice in
-            let quality = DubSpeaker.qualityLabel(voice)
-            let title: String
-            if duplicateNames.contains(voice.name) {
-                let region = voice.language.replacingOccurrences(of: "_", with: "-")
-                title = "\(voice.name) · \(quality) · \(region)"
-            } else {
-                title = "\(voice.name) · \(quality)"
-            }
-            return VoiceOption(id: voice.identifier, title: title)
-        }
+        voiceOptions = DubSpeaker.optionTitles(for: voices).map { VoiceOption(id: $0.id, title: $0.title) }
         if !voiceOptions.contains(where: { $0.id == voiceID }) {
             voiceID = voices.first?.identifier ?? ""
         }
@@ -622,15 +612,16 @@ final class DubbingController {
         let rank = DubSpeaker.qualityRank(selected)
         voiceSoundsSynthetic = rank <= 1
         let quality = DubSpeaker.qualityLabel(selected)
+        let voiceName = DubSpeaker.displayName(selected)
         switch rank {
         case 6, 5:
-            voiceDetail = "\(selected.name) is a \(quality) voice, so the dub sounds more natural."
+            voiceDetail = "\(voiceName) is a \(quality) voice, so the dub sounds more natural."
         case 4, 3:
-            voiceDetail = "\(selected.name) is a natural voice. Download a Premium voice if you want it even closer to a person."
+            voiceDetail = "\(voiceName) is a natural voice. Download a Premium voice if you want it even closer to a person."
         case 2:
-            voiceDetail = "\(selected.name) is an expressive voice. A Natural or Premium voice sounds less stylized."
+            voiceDetail = "\(voiceName) is an expressive voice. A Natural or Premium voice sounds less stylized."
         default:
-            voiceDetail = "\(selected.name) is a standard voice and can sound synthetic. Choose a Natural or Premium voice, or download one with Download voices."
+            voiceDetail = "\(voiceName) is a standard voice and can sound synthetic. Choose a Natural or Premium voice, or download one with Download voices."
         }
     }
 
@@ -703,8 +694,13 @@ final class OnDeviceTranslator {
     private var session: TranslationSession?
     private var sourceID = ""
     private var targetID = ""
+    private var sourceName = ""
+    private var targetName = ""
 
     func prepare(source: Locale.Language, target: Locale.Language) {
+        sourceName = AppleIntelligenceDub.languageName(source)
+        targetName = AppleIntelligenceDub.languageName(target)
+        AppleIntelligenceDub.warm()
         let nextSource = source.minimalIdentifier
         let nextTarget = target.minimalIdentifier
         guard session == nil || sourceID != nextSource || targetID != nextTarget else { return }
@@ -717,9 +713,15 @@ final class OnDeviceTranslator {
         guard let session else {
             throw DubError.packNotInstalled
         }
-        let response = try await session.translate(text)
-        let translated = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !translated.isEmpty else { throw TranslationError.nothingToTranslate }
-        return translated
+        let heard = await AppleIntelligenceDub.correct(text, language: sourceName)
+        let response = try await session.translate(heard)
+        let draft = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !draft.isEmpty else { throw TranslationError.nothingToTranslate }
+        return await AppleIntelligenceDub.polish(
+            source: heard,
+            draft: draft,
+            sourceLanguage: sourceName,
+            targetLanguage: targetName
+        )
     }
 }

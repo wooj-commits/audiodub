@@ -362,6 +362,7 @@ final class PhoneDubController {
     }
 
     func refreshInstalledVoices() {
+        DubSpeaker.refreshInstalledVoiceCache()
         refreshVoices()
         speaker.useVoice(identifier: voiceID)
         applySpeechTuning()
@@ -640,12 +641,7 @@ final class PhoneDubController {
             return
         }
         let voices = DubSpeaker.matchingVoices(for: targetLanguage)
-        let duplicateNames = Set(Dictionary(grouping: voices, by: \.name).filter { $0.value.count > 1 }.keys)
-        voiceOptions = voices.map { voice in
-            let quality = DubSpeaker.qualityLabel(voice)
-            let title = duplicateNames.contains(voice.name) ? "\(voice.name) · \(quality) · \(voice.language)" : "\(voice.name) · \(quality)"
-            return VoiceOption(id: voice.identifier, title: title)
-        }
+        voiceOptions = DubSpeaker.optionTitles(for: voices).map { VoiceOption(id: $0.id, title: $0.title) }
         if !voiceOptions.contains(where: { $0.id == voiceID }) {
             voiceID = voices.first?.identifier ?? ""
         }
@@ -669,12 +665,15 @@ final class PhoneDubController {
         voiceReady = true
         let rank = DubSpeaker.qualityRank(selected)
         voiceSoundsSynthetic = rank <= 1
-        if rank >= 3 {
-            voiceDetail = "\(selected.name) is a natural voice."
+        let voiceName = DubSpeaker.displayName(selected)
+        if rank >= 5 {
+            voiceDetail = "\(voiceName) is a \(DubSpeaker.qualityLabel(selected)) voice."
+        } else if rank >= 3 {
+            voiceDetail = "\(voiceName) is a natural voice."
         } else if rank == 2 {
-            voiceDetail = "\(selected.name) is an expressive voice."
+            voiceDetail = "\(voiceName) is an expressive voice."
         } else {
-            voiceDetail = "\(selected.name) can sound synthetic. Choose a Natural voice if one is listed."
+            voiceDetail = "\(voiceName) can sound synthetic. Choose a Natural voice if one is listed."
         }
     }
 
@@ -815,8 +814,13 @@ final class OnDeviceTranslator {
     private var session: TranslationSession?
     private var sourceID = ""
     private var targetID = ""
+    private var sourceName = ""
+    private var targetName = ""
 
     func prepare(source: Locale.Language, target: Locale.Language) {
+        sourceName = AppleIntelligenceDub.languageName(source)
+        targetName = AppleIntelligenceDub.languageName(target)
+        AppleIntelligenceDub.warm()
         let nextSource = source.minimalIdentifier
         let nextTarget = target.minimalIdentifier
         guard session == nil || sourceID != nextSource || targetID != nextTarget else { return }
@@ -827,9 +831,15 @@ final class OnDeviceTranslator {
 
     func translate(_ text: String) async throws -> String {
         guard let session else { throw PhoneError.packNotInstalled }
-        let response = try await session.translate(text)
-        let translated = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !translated.isEmpty else { throw TranslationError.nothingToTranslate }
-        return translated
+        let heard = await AppleIntelligenceDub.correct(text, language: sourceName)
+        let response = try await session.translate(heard)
+        let draft = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !draft.isEmpty else { throw TranslationError.nothingToTranslate }
+        return await AppleIntelligenceDub.polish(
+            source: heard,
+            draft: draft,
+            sourceLanguage: sourceName,
+            targetLanguage: targetName
+        )
     }
 }

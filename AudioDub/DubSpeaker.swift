@@ -292,22 +292,95 @@ final class DubSpeaker: NSObject, @unchecked Sendable {
     }
     #endif
 
+    private static var installedVoiceCache: [AVSpeechSynthesisVoice]?
+
+    /// Drops the cached voice list so a download from System Settings shows up on the next refresh.
+    static func refreshInstalledVoiceCache() {
+        installedVoiceCache = nil
+    }
+
+    /// Voices `speechVoices()` already returns, plus downloaded Premium and Enhanced voices that
+    /// the system list leaves out until they are asked for by identifier.
+    static func installedVoices() -> [AVSpeechSynthesisVoice] {
+        if let installedVoiceCache { return installedVoiceCache }
+        var byIdentifier: [String: AVSpeechSynthesisVoice] = [:]
+        for voice in AVSpeechSynthesisVoice.speechVoices() where isListedQuality(voice) {
+            byIdentifier[voice.identifier] = voice
+        }
+        for identifier in VoiceCatalog.identifiers {
+            guard byIdentifier[identifier] == nil else { continue }
+            guard let voice = AVSpeechSynthesisVoice(identifier: identifier) else { continue }
+            guard isListedQuality(voice) else { continue }
+            byIdentifier[voice.identifier] = voice
+        }
+        let voices = Array(byIdentifier.values)
+        installedVoiceCache = voices
+        return voices
+    }
+
     static func matchingVoices(for language: Locale.Language) -> [AVSpeechSynthesisVoice] {
         let code = language.languageCode?.identifier ?? language.minimalIdentifier
-        return AVSpeechSynthesisVoice.speechVoices().filter { voice in
-            let matchesLanguage = voice.language.caseInsensitiveCompare(code) == .orderedSame
-                || voice.language.lowercased().hasPrefix(code.lowercased() + "-")
-            return matchesLanguage && isNaturalSounding(voice)
+        let matched = installedVoices().filter { matches(languageCode: code, voice: $0) }
+        var bestByTier: [String: AVSpeechSynthesisVoice] = [:]
+        for voice in matched {
+            let key = "\(displayName(voice))|\(voice.language.lowercased())|\(qualityLabel(voice))"
+            if let existing = bestByTier[key], qualityRank(existing) >= qualityRank(voice) { continue }
+            bestByTier[key] = voice
         }
-        .sorted { lhs, rhs in
+        return bestByTier.values.sorted { lhs, rhs in
             let left = qualityRank(lhs)
             let right = qualityRank(rhs)
             if left != right { return left > right }
             let leftRegion = regionMatch(lhs)
             let rightRegion = regionMatch(rhs)
             if leftRegion != rightRegion { return leftRegion > rightRegion }
-            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            return displayName(lhs).localizedCaseInsensitiveCompare(displayName(rhs)) == .orderedAscending
         }
+    }
+
+    static func optionTitles(for voices: [AVSpeechSynthesisVoice]) -> [(id: String, title: String)] {
+        let base = voices.map { choiceTitle(for: $0, disambiguateRegion: false) }
+        let duplicateBase = Set(Dictionary(grouping: base, by: { $0 }).filter { $0.value.count > 1 }.keys)
+        return zip(voices, base).map { voice, title in
+            let shown = duplicateBase.contains(title) ? choiceTitle(for: voice, disambiguateRegion: true) : title
+            return (voice.identifier, shown)
+        }
+    }
+
+    static func displayName(_ voice: AVSpeechSynthesisVoice) -> String {
+        let raw = voice.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.isEmpty || raw.range(of: #"^Voice \d+$"#, options: .regularExpression) != nil {
+            return nameFromIdentifier(voice.identifier)
+        }
+        return raw
+    }
+
+    static func choiceTitle(for voice: AVSpeechSynthesisVoice, disambiguateRegion: Bool) -> String {
+        let quality = qualityLabel(voice)
+        if disambiguateRegion {
+            let region = voice.language.replacingOccurrences(of: "_", with: "-")
+            return "\(displayName(voice)) · \(quality) · \(region)"
+        }
+        return "\(displayName(voice)) · \(quality)"
+    }
+
+    private static func matches(languageCode code: String, voice: AVSpeechSynthesisVoice) -> Bool {
+        let voiceCode = voice.language.replacingOccurrences(of: "_", with: "-")
+        if voiceCode.caseInsensitiveCompare(code) == .orderedSame { return true }
+        return voiceCode.lowercased().hasPrefix(code.lowercased() + "-")
+    }
+
+    private static func nameFromIdentifier(_ identifier: String) -> String {
+        let token = identifier.split(separator: ".").last.map(String.init) ?? identifier
+        let pieces = token.split(separator: "_").map(String.init)
+        let raw: String
+        if pieces.count >= 2, pieces[0].lowercased().contains("gryphon") || identifier.contains("ttsbundle") {
+            raw = pieces[1]
+        } else {
+            raw = token
+        }
+        guard let first = raw.first else { return raw }
+        return first.uppercased() + raw.dropFirst()
     }
 
     static func bestVoice(for language: Locale.Language) -> AVSpeechSynthesisVoice? {
@@ -324,21 +397,33 @@ final class DubSpeaker: NSObject, @unchecked Sendable {
         }
     }
 
-    /// System voices all report the same quality value. The identifier is what separates a natural
-    /// voice from a novelty one.
+    /// System voices often share one quality value. The identifier is what separates Premium,
+    /// Enhanced, and Natural from novelty voices.
     static func qualityRank(_ voice: AVSpeechSynthesisVoice) -> Int {
         let identifier = voice.identifier.lowercased()
-        let name = voice.name.lowercased()
-        if identifier.contains("premium") || name.contains("premium") || voice.quality == .premium { return 6 }
-        if identifier.contains("enhanced") || name.contains("enhanced") || voice.quality == .enhanced { return 5 }
-        if identifier.contains("siri") || identifier.contains("natural") || identifier.contains("compact") || name.contains("natural") { return 4 }
+        if isNovelty(voice) { return 0 }
+        if identifier.contains("premium") || voice.quality == .premium { return 6 }
+        if identifier.contains("siri") || identifier.contains("ttsbundle") { return 6 }
+        if identifier.contains("enhanced") || voice.quality == .enhanced { return 5 }
         if identifier.contains("super-compact") { return 3 }
-        if identifier.contains("eloquence") { return 2 }
+        if identifier.contains("compact") || identifier.contains("natural") { return 4 }
         return 1
     }
 
     static func isNaturalSounding(_ voice: AVSpeechSynthesisVoice) -> Bool {
         qualityRank(voice) >= 3
+    }
+
+    private static func isListedQuality(_ voice: AVSpeechSynthesisVoice) -> Bool {
+        isNaturalSounding(voice)
+    }
+
+    private static func isNovelty(_ voice: AVSpeechSynthesisVoice) -> Bool {
+        let identifier = voice.identifier.lowercased()
+        if voice.voiceTraits.contains(.isNoveltyVoice) { return true }
+        if identifier.contains("eloquence") { return true }
+        if identifier.contains("speech.synthesis.voice") { return true }
+        return false
     }
 
     static func regionMatch(_ voice: AVSpeechSynthesisVoice) -> Int {
