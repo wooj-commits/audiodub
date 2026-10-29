@@ -1,0 +1,15 @@
+build/
+build-ios/
+DerivedData/
+.DS_Store
+*.xcuserstate
+xcuserdata/
+*.xcarchive
+*.tgz
+audiodub-src.tgz
+.idea/
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
